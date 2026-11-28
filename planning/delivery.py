@@ -52,6 +52,12 @@ class PlaybackClient:
     def send_issue(self, issue):
         return self._request('/issue', issue.to_wire())
 
+    def send_candidates(self, payload):
+        return self._request('/candidates', payload)
+
+    def send_selection(self, payload):
+        return self._request('/selection', payload)
+
     def send_stop(self, rehearsal_id, fade_id, stop_id):
         return self._request('/stop', {
             'rehearsal_id': rehearsal_id, 'fade_id': fade_id, 'stop_id': stop_id,

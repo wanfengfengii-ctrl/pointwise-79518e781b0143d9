@@ -169,7 +169,8 @@ def serve(port):
     try:
         with serve_control(ROOT / 'candidate-control.sqlite3', playback.url, port) as control:
             print(json.dumps({'service': 'control', 'url': control.url,
-                              'playback_url': playback.url}), flush=True)
+                              'playback': {'service': 'playback', 'url': playback.url}},
+                             ensure_ascii=False), flush=True)
             control.serve_forever()
     except KeyboardInterrupt:
         pass

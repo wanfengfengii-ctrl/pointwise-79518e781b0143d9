@@ -1,6 +1,6 @@
 import argparse
 
-from planning import issue, preview, receipts
+from planning import candidates, issue, preview, receipts
 from planning.curve import LinearFade
 from planning.delivery import PlaybackClient, PlaybackUnavailable
 from planning.stop import query_stop, submit_stop
@@ -23,9 +23,23 @@ class ControlHandler(JsonHandler):
     def _post(self, route, body):
         path = self.server.db_path
         playback = self.server.playback
-        if route not in ('/seed', '/config', '/open', '/preview', '/issue', '/stop'):
+        if route not in (
+            '/seed', '/config', '/open', '/preview', '/issue', '/stop',
+            '/candidates', '/selection',
+        ):
             return unknown_route()
         rehearsal_id = text(body.get('rehearsal_id'), 'rehearsal_id')
+        if route == '/candidates':
+            return self._install_candidates(path, playback, body)
+        if route == '/selection':
+            return self._sync_selection(path, playback, body)
+        if route in ('/issue', '/stop'):
+            with transaction(path) as db:
+                if candidates.is_candidate_rehearsal(db, rehearsal_id):
+                    raise BusinessError(
+                        409, 'CANDIDATE_REHEARSAL',
+                        'Candidate rehearsals reject ordinary issues and stops',
+                    )
         if route == '/stop':
             record = submit_stop(
                 path, playback, rehearsal_id, text(body.get('fade_id'), 'fade_id'),
@@ -86,6 +100,46 @@ class ControlHandler(JsonHandler):
             return 202, {**original, 'status': 'pending'}
         return 200, {**original, 'status': status}
 
+    def _install_candidates(self, path, playback, body):
+        request = candidates.CandidateRequest.from_wire(body)
+        with transaction(path, write=True) as db:
+            row, _created = candidates.save_order(db, request)
+            if row['verified']:
+                return 200, {**request.to_wire(), 'status': 'installed'}
+            payload = candidates.build_playback_payload(db, request)
+        try:
+            reply = playback.send_candidates(payload)
+        except PlaybackUnavailable:
+            reply = None
+        if reply is None:
+            return 202, {**request.to_wire(), 'status': 'pending_install'}
+        expected = {**payload, 'status': 'installed'}
+        if reply != expected:
+            with transaction(path, write=True) as db:
+                candidates.discard_unverified_order(db, request.rehearsal_id)
+            raise BusinessError(409, 'CANDIDATE_REJECTED', 'Playback rejected the candidate order')
+        with transaction(path, write=True) as db:
+            candidates.mark_order_verified(db, request.rehearsal_id)
+        return 200, {**request.to_wire(), 'status': 'installed'}
+
+    def _sync_selection(self, path, playback, body):
+        request = candidates.SelectionRequest.from_wire(body)
+        with transaction(path, write=True) as db:
+            row, _created = candidates.save_selection(db, request)
+            if row['synced']:
+                return 200, {**request.to_wire(), 'status': 'selected'}
+        try:
+            reply = playback.send_selection(request.to_wire())
+        except PlaybackUnavailable:
+            reply = None
+        if reply is None:
+            return 202, {**request.to_wire(), 'status': 'pending_sync'}
+        if reply != {**request.to_wire(), 'status': 'selected'}:
+            raise BusinessError(409, 'SELECTION_REJECTED', 'Playback rejected the selection')
+        with transaction(path, write=True) as db:
+            candidates.mark_selection_synced(db, request.rehearsal_id)
+        return 200, {**request.to_wire(), 'status': 'selected'}
+
 
 class ControlServer(LocalServer):
     def __init__(self, port, db_path, playback):
@@ -95,7 +149,10 @@ class ControlServer(LocalServer):
 
 def serve_control(db_path, playback_url, port=0):
     playback = PlaybackClient(playback_url)
-    initialize_database(db_path, config.SCHEMA, preview.SCHEMA, issue.SCHEMA, receipts.SCHEMA)
+    initialize_database(
+        db_path, config.SCHEMA, preview.SCHEMA, issue.SCHEMA, receipts.SCHEMA,
+        candidates.ORDER_SCHEMA, candidates.SELECTION_SCHEMA,
+    )
     return ControlServer(port, db_path, playback)
 
 
